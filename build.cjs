@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const read = (p) => fs.readFileSync(path.join(__dirname, p), 'utf8');
 // 部品を足したら、ここと app.html の /*__名前__*/ を足す
-const parts = { ICONS: 'src/icons.js', FAMNET: 'src/famnet.js', GAME: 'src/game.js' };
+const parts = { ICONS: 'src/icons.js', FAMNET: 'src/famnet.js', ENGINE: 'src/engine.js', TIMING: 'src/timing.js', AUDIO: 'src/audio.js', GAME: 'src/game.js' };
 let out = read('src/app.html');
 for (const [k, f] of Object.entries(parts)) {
   const code = read(f);
