@@ -165,7 +165,8 @@
       if (k === 'lobby') return 'lobby';
       if (st.P.length === 1) online = online.filter((p) => p.pid === pid); // ひとりのあとのもう1回は押した人だけ（仕様 D7）
       const host = online.some((p) => p.pid === table.meta.host) ? table.meta.host : pid;
-      return Actions.start(db, Object.assign({}, tree, { current: null, settings: { jama: table.meta.jama } }), online, host, rnd, now);
+      const r = await Actions.start(db, Object.assign({}, tree, { current: null, settings: { jama: table.meta.jama } }), online, host, rnd, now);
+      return r === false ? 'nostart' : r; // after は書けたが、次のゲームは他の人が先にはじめた
     },
     async cleanup(db, tid) {
       if ((await db.get('current')) !== tid) return false;

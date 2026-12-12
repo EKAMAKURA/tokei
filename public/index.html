@@ -843,7 +843,8 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
       if (k === 'lobby') return 'lobby';
       if (st.P.length === 1) online = online.filter((p) => p.pid === pid); // ひとりのあとのもう1回は押した人だけ（仕様 D7）
       const host = online.some((p) => p.pid === table.meta.host) ? table.meta.host : pid;
-      return Actions.start(db, Object.assign({}, tree, { current: null, settings: { jama: table.meta.jama } }), online, host, rnd, now);
+      const r = await Actions.start(db, Object.assign({}, tree, { current: null, settings: { jama: table.meta.jama } }), online, host, rnd, now);
+      return r === false ? 'nostart' : r; // after は書けたが、次のゲームは他の人が先にはじめた
     },
     async cleanup(db, tid) {
       if ((await db.get('current')) !== tid) return false;
@@ -978,13 +979,21 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
       if (!Ctx) return null;
       if (!AC) {
         try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) { console.warn('audioSession', e); } // 消音スイッチでも鳴らす試み〔iPhone で要確認〕
-        AC = new Ctx();
+        AC = newCtx(Ctx);
       }
-      if (AC.state === 'closed') AC = new Ctx();
+      if (AC.state === 'closed') AC = newCtx(Ctx);
       if (AC.state !== 'running') { const r = AC.resume(); if (r && r.catch) r.catch((e) => console.warn('音を再開できません', e)); }
       return AC;
     } catch (e) { console.warn('音を出せません', e); return null; }
   }
+  /** AudioContext を作る。出口の手前に音量のつまみ（音なしは0。suspend すると予約した音の時刻がずれるため）。状態が変わったら画面を作り直す（低6） */
+  function newCtx(Ctx) {
+    const ac = new Ctx();
+    ac.master = ac.createGain(); ac.master.gain.setValueAtTime(S.sound ? 1 : 0, 0); ac.master.connect(ac.destination);
+    ac.onstatechange = () => { if (S.screenKey.startsWith('run:') || S.screenKey.startsWith('res:')) rebuild(); };
+    return ac;
+  }
+  const out = () => AC.master || AC.destination;
   const audioReady = () => !!(S.sound && AC && AC.state === 'running');
   for (const ev of ['pointerdown', 'touchend', 'click']) document.addEventListener(ev, () => { audio(); }, { passive: true });
   /** サーバー時刻 serverT に鳴らす（lateOk ms より遅れたら鳴らさない）。戻り値: AudioContext の時刻か null */
@@ -992,13 +1001,14 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
     if (!audioReady()) return null;
     const when = AU.toCtxTime(serverT, serverNow(), AC.currentTime, lateOk == null ? 300 : lateOk);
     if (when == null) return null;
-    try { AU.play(AC, AC.destination, kind, when); } catch (e) { console.warn('音の合成', e); return null; }
+    try { AU.play(AC, out(), kind, when); } catch (e) { console.warn('音の合成', e); return null; }
     return when;
   }
   const playNow = (kind) => { audio(); return audioReady() ? playAt(serverNow(), kind, 1000) : null; };
   function setSound(on) {
     S.sound = on; localStorage.setItem(LS.sound, on ? 'on' : 'off');
-    if (on) audio(); else if (AC && AC.state === 'running' && AC.suspend) AC.suspend().catch((e) => console.warn('suspend', e));
+    if (AC && AC.master) AC.master.gain.setValueAtTime(on ? 1 : 0, AC.currentTime);
+    if (on) audio();
     S.screenKey = ''; render();
   }
   const soundBtn = () => h('button', { class: 'outline', 'aria-label': S.sound ? '音をオフにする' : '音をオンにする', onclick: () => setSound(!S.sound) }, S.sound ? '🔊 音あり' : '🔇 音なし');
@@ -1145,6 +1155,7 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible' || !S.db) return;
     S.db.ensureOpen(30000); heartbeat();
+    checkClockJump(); render(); // 画面を消さない設定（wakeLock）は隠れると外れるので、render で頼み直す
   });
   function onTree(tree) {
     S.tree = tree;
@@ -1180,7 +1191,20 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
       dutyPauseUntil = Date.now() + 4000;
     } finally { dutyBusy = false; }
   }
-  const frame = () => { const { table, st } = S.view; if (table && st && st.phase === 'run' && st.P.includes(S.me)) runTick(table, st); if (S.tick) S.tick(); };
+  let lastWall = Date.now(), lastPerf = perfNow();
+  /** 端末の時計（Date）と performance.now の進みが0.5秒以上違えば、今のラウンドの起点をサーバー時刻から引き直す（仕様 §6） */
+  function checkClockJump() {
+    const w = Date.now(), p = perfNow();
+    const jump = Math.abs((w - lastWall) - (p - lastPerf));
+    lastWall = w; lastPerf = p;
+    if (jump < 500) return;
+    const { table, st } = S.view;
+    if (!table || !st || st.phase !== 'run' || !S.offsetOk) return;
+    const run = S.runs[runKey(table, st.r)];
+    if (run && run.cs == null) { run.startPerf = TM.startPerfAt(st.G, serverNow(), p); run.resynced = true; console.warn('時計の進みがずれたので起点を引き直しました', jump); }
+  }
+  const frame = () => {
+    checkClockJump(); const { table, st } = S.view; if (table && st && st.phase === 'run' && st.P.includes(S.me)) runTick(table, st); if (S.tick) S.tick(); };
   setInterval(() => { runDuty(); if (S.view.table && S.view.st && S.view.st.P.includes(S.me) && !S.view.st.stopped) scheduleSounds(S.view.table, S.view.st); frame(); }, 200);
   if (window.requestAnimationFrame) { const loop = () => { try { frame(); } catch (e) { console.error(e); } window.requestAnimationFrame(loop); }; window.requestAnimationFrame(loop); }
 
@@ -1199,27 +1223,27 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
     const out = [];
     if (st.phase === 'run') {
       const G0 = st.G, rh = R[st.r].rhythm;
-      out.push(['jingle', st.start + 200]);
+      out.push(['jingle', st.start + 200, null, 1500]);
       if (rh) E.CLAPS.forEach((c, i) => out.push(['clap', st.start + T.DEMO + c, 'demo' + i]));
       for (const d of [3000, 2000, 1000]) out.push(['pi', G0 - d, 'pi' + d]);
       if (!rh) out.push(['pon', G0]);
     } else if (st.phase === 'res') {
-      out.push(['drum', st.start]);
+      out.push(['drum', st.start, null, 1500]);
       const res = st.results[st.r];
-      if (res && st.P.some((p) => res[p].err === 0)) out.push(['fanfare', st.start + T.DRUM + 200]);
+      if (res && st.P.some((p) => res[p].err === 0)) out.push(['fanfare', st.start + T.DRUM + 200, null, 1500]);
     } else if (st.phase === 'final') {
-      out.push(['fanfare', st.start + 300]);
+      out.push(['fanfare', st.start + 300, null, 1500]);
     }
     return out;
   }
   function scheduleSounds(table, st) {
     if (!audioReady()) return;
     const now = serverNow();
-    for (const [kind, at, tag] of soundPlan(table, st)) {
+    for (const [kind, at, tag, lateOk] of soundPlan(table, st)) {
       const key = table.id + ':' + st.mark + ':' + (tag || kind);
       if (S.played[key] || at - now > 1500) continue;
       S.played[key] = true;
-      playAt(at, kind, 300);
+      playAt(at, kind, lateOk || 300);
     }
   }
 
@@ -1233,12 +1257,12 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
     const now = serverNow();
     let startPerf = TM.startPerfAt(st.G, now, perfNow()), audioStart = false;
     if (R[st.r].rhythm) {
-      if (S.sound && !audioReady() && st.G - now > 1500) return null; // 音のロック解除を待つ（G の1.5秒前まで）
+      if (st.G - now > 1500) return null; // 予約と起点は G の1.5秒前に決める（音が止まって予約の時刻がずれる余地を小さく。仕様 §6）
       if (audioReady()) {
         const c0 = AU.toCtxTime(st.G, now, AC.currentTime, 0);
         if (c0 != null) {
           try {
-            E.CLAPS.slice(0, E.LIVE_CLAPS).forEach((c) => AU.play(AC, AC.destination, 'clap', c0 + c / 1000));
+            E.CLAPS.slice(0, E.LIVE_CLAPS).forEach((c) => AU.play(AC, out(), 'clap', c0 + c / 1000));
             let stamp = null;
             try { stamp = AC.getOutputTimestamp ? AC.getOutputTimestamp() : null; } catch (e) { console.warn('getOutputTimestamp', e); }
             startPerf = TM.startPerfFromAudio(c0, { stamp, perfNow: perfNow(), ctxNow: AC.currentTime, baseLatency: AC.baseLatency, outputLatency: AC.outputLatency });
@@ -1251,11 +1275,15 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
     S.runs[key] = run;
     return run;
   }
+  const SEND_TIMEOUT = 5000;
   function sendStop(table, run) {
     if (run.res === 'sending') return;
     run.res = 'sending';
-    G.Actions.stop(S.db, table.id, run.r, S.me, run.cs).then((ok) => { run.res = ok ? 'ok' : 'denied'; run.at = Date.now(); },
-      (e) => { console.warn('止めた時間を送れません。送り直します', e); run.res = 'error'; run.at = Date.now(); });
+    const token = (run.token || 0) + 1; run.token = token;
+    const done = (res) => { if (run.res === 'ok') return; if (run.token !== token && res !== 'ok') return; run.res = res; run.at = Date.now(); };
+    setTimeout(() => { if (run.token === token && run.res === 'sending') { console.warn('止めた時間の送信が応答なし。送り直します'); done('error'); } }, SEND_TIMEOUT);
+    G.Actions.stop(S.db, table.id, run.r, S.me, run.cs).then((ok) => done(ok ? 'ok' : 'denied'),
+      (e) => { console.warn('止めた時間を送れません。送り直します', e); done('error'); });
   }
   function stopNow(table, st, stamp) {
     const run = S.runs[runKey(table, st.r)];
@@ -1278,8 +1306,8 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
     if (j && j.k === 'beep' && run.cs == null && audioReady()) {
       for (;;) {
         const at = run.startPerf + TM.fakeBeepAt(st.r, j.x, run.beepK);
-        if (at >= TM.autoStopAt(run.startPerf, st.r) || at - p > 300) break;
-        if (at >= p - 50) AU.play(AC, AC.destination, 'fake', AC.currentTime + Math.max(0, at - p) / 1000);
+        if (at >= TM.autoStopAt(run.startPerf, st.r) || at - p > 100) break;
+        if (at >= p - 50) AU.play(AC, out(), 'fake', AC.currentTime + Math.max(0, at - p) / 1000);
         run.beepK += 1;
       }
     }
@@ -1393,7 +1421,7 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
         timer, jamaBox, caution,
         stopBtn, doneEl,
         rh && !mine ? h('div', { class: 'note center', text: '頭の中で「七」を続けて、最後の1拍で止めろ！' }) : null,
-        who.el, unlockBar(), soundBtn(), abortButton(table, st));
+        who.el, rh && run0 && !run0.audioStart && S.sound ? h('div', { class: 'note center', text: 'このラウンドは音が出せませんでした。点を見て合わせてね' }) : unlockBar(), soundBtn(), abortButton(table, st));
       S.tick = () => {
         const v = S.view.st; if (!v || v.phase !== 'run' || v.r !== r) return;
         const now = serverNow(), pre = v.G - now;
@@ -1469,14 +1497,14 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
         h('div', { class: 'telop center', style: 'font-size:40px', text: '結果発表！' }),
         h('div', { class: 'card center', style: 'align-items:center' },
           perfect.length ? h('span', { class: 'pill', style: 'background:var(--red);color:#fff;font-size:18px', text: '🎉 ぴったり賞 🎉' }) : h('b', { text: '1位' }),
-          h('div', { class: 'head', style: 'font-size:26px', text: heroes.map((x) => nameOf(st, x.pid)).join('・') }),
-          h('div', { class: 'head', style: 'font-size:52px;color:var(--red)', text: E.fmt(heroes[0].cs) }),
-          h('div', { style: 'font-weight:800', text: '誤差 ' + sec(heroes[0].err) })),
+          heroes.map((x) => h('div', null,
+            h('div', { class: 'head', style: 'font-size:26px', text: nameOf(st, x.pid) }),
+            h('div', { class: 'head', style: 'font-size:' + (heroes.length > 1 ? 40 : 52) + 'px;color:var(--red)', text: E.fmt(x.cs) }),
+            h('div', { style: 'font-weight:800', text: '誤差 ' + sec(x.err) + (x.auto ? '　止め忘れ（自動）' : '') })))),
         h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, order.filter((x) => !heroes.includes(x)).map((x) => h('div', { class: 'rank' },
           h('div', { class: 'n', text: String(x.place) }), iconEl(table.meta.icons && table.meta.icons[x.pid], 26),
           h('div', { class: 'who' }, nameOf(st, x.pid), h('small', { text: '止めた時間 ' + sec(x.cs) + (x.auto ? '　止め忘れ（自動）' : '') })),
           h('div', { class: 'pt' }, diffEl(x))))),
-        heroes.some((x) => x.auto) ? h('div', { class: 'note center', text: '止め忘れ（自動）: ' + heroes.filter((x) => x.auto).map((x) => nameOf(st, x.pid)).join('・') }) : null,
         h('div', { class: 'card' }, h('b', { text: 'ここまでの誤差の合計' }),
           h('div', { style: 'font-weight:800;line-height:1.7', text: running.map((x) => nameOf(st, x.pid) + ' ' + E.fmt(x.sum)).join('　') })),
         nextBtn, abortButton(table, st));
@@ -1503,6 +1531,7 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
     show('final:' + table.id, (root) => {
       const meta = table.meta, rank = st.standings;
       const solo = st.P.length === 1;
+      const player = st.P.includes(S.me);
       const hallNote = h('div', { class: 'note center' });
       const newsBox = h('div', { class: 'card', style: 'gap:4px' });
       const after = (k) => act(async () => {
@@ -1510,24 +1539,25 @@ input.in { width: 100%; height: 52px; border-radius: 14px; border: 3px solid var
         if (k === 'again' && !solo && on.length > E.MAX_PLAYERS) { toast(E.MAX_PLAYERS + '人までです（いま' + on.length + '人）。「待合室へ」から', true); return; }
         const r = await G.Actions.after(S.db, S.tree, table, st, k, S.me, on, lotRnd, serverNow());
         if (r === false) toast('ほかの人が先に押しました');
+        else if (r === 'nostart') toast('ほかの人が先に次のゲームをはじめました');
       }, 'after');
       const winners = rank.filter((x) => x.place === 1);
       const w0 = winners[0];
       const stat = (label, v) => h('div', { class: 'card center', style: 'flex:1;padding:10px;gap:2px' }, h('div', { class: 'note', text: label }), h('div', { class: 'head', style: 'font-size:26px;color:var(--red)', text: v }));
       put(root,
         h('div', { class: 'row' }, h('span', { class: 'pill blue', text: '最終結果　' + (meta.jama ? 'ジャマあり' : 'ジャマなし') })),
-        h('div', { class: 'center', style: 'font-weight:800', text: solo ? 'あなたの記録' : '今日の体内時計王は' }),
+        h('div', { class: 'center', style: 'font-weight:800', text: solo ? nameOf(st, st.P[0]) + (player ? 'の記録' : 'さんの記録') : '今日の体内時計王は' }),
         solo ? null : h('div', { class: 'telop center', style: 'font-size:44px', text: winners.map((x) => nameOf(st, x.pid)).join('・') }),
         h('div', { class: 'row', style: 'gap:10px' }, stat('誤差の合計', sec(w0.sum)), stat('平均誤差', E.fmtAvg(w0.sum) + '秒')),
         solo ? null : h('div', { class: 'card' }, h('table', { class: 'tbl' },
           h('tr', null, h('th', { text: '' }), h('th', { text: '名前' }), h('th', { class: 'num', text: '合計' }), h('th', { class: 'num', text: '平均' })),
           rank.map((x) => h('tr', null, h('td', { text: String(x.place) }), h('td', { text: nameOf(st, x.pid) }), h('td', { class: 'num', text: E.fmt(x.sum) }), h('td', { class: 'num', text: E.fmtAvg(x.sum) }))))),
-        h('div', { class: 'card', style: 'gap:2px' }, h('b', { text: 'ラウンドごとの誤差（あなた）' }),
-          st.P.includes(S.me) ? R.map((x, i) => h('div', { class: 'row note' }, h('span', { text: x.name }), h('span', { text: st.results[i] ? E.diffText(st.results[i][S.me].cs, i) : '―' }))) : null),
+        player ? h('div', { class: 'card', style: 'gap:2px' }, h('b', { text: 'ラウンドごとの誤差（あなた）' }),
+          R.map((x, i) => h('div', { class: 'row note' }, h('span', { text: x.name }), h('span', { text: st.results[i] ? E.diffText(st.results[i][S.me].cs, i) : '―' })))) : null,
         newsBox, hallNote,
-        h('button', { class: 'btn', onclick: () => after('again') }, 'もう1回！'),
+        solo && !player ? h('div', { class: 'note center', text: '次は待合室から、みんなで遊べます' }) : h('button', { class: 'btn', onclick: () => after('again') }, 'もう1回！'),
         h('button', { class: 'btn sub', onclick: () => goPage('hall') }, '殿堂を見る'),
-        h('button', { class: 'link', onclick: () => after('lobby') }, '待合室へ（ジャマを変える）'),
+        solo && !player ? h('button', { class: 'btn', onclick: () => after('lobby') }, '待合室へ') : h('button', { class: 'link', onclick: () => after('lobby') }, '待合室へ（ジャマを変える）'),
         connLine());
       return () => {
         const hall = (S.tree && S.tree.hall) || {};
